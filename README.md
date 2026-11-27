@@ -1,5 +1,9 @@
 # FixDorettaTogether
 
+![Fix Doretta Together. A dwarf repairs Doretta with a pipe wrench.](docs/media/fix-doretta-together-cover.png)
+
+*Cover uses a Ghost Ship Games gameplay screenshot with added lettering.* [Original screenshot](https://drive.google.com/file/d/1Y-nvt8ZpskRTWKl8oWuNYfOjN2Gll6_T/view)
+
 A host-side Deep Rock Galactic mod for cooperative Drilldozer repairs in Escort Duty. Each player holding the normal repair interaction contributes on their own timer. A player who starts later has their own first repair pulse and cadence. Releasing the interaction ends that hold.
 
 Install `FixDorettaTogether_P.pak` on the host using a DRG mod loader that supports mission `InitCave` Blueprints. Other players use the normal repair input with an unmodified client. A copy installed only on a joining client is inactive.
