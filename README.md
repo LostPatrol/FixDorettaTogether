@@ -15,3 +15,5 @@ pwsh -File .\scripts\Build-Pak.ps1
 ```
 
 The Pak is written to `dist/FixDorettaTogether_P.pak`.
+
+The mod's code is licensed under the [MIT License](LICENSE).
