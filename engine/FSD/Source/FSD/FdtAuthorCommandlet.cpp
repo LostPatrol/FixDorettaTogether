@@ -3,14 +3,25 @@
 #include "FdtStockTypes.h"
 
 #include "Engine/Blueprint.h"
+#include "Engine/Player.h"
+#include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerState.h"
+#include "K2Node_AddDelegate.h"
 #include "K2Node_BreakStruct.h"
 #include "K2Node_CallArrayFunction.h"
 #include "K2Node_CallDelegate.h"
+#include "K2Node_CreateDelegate.h"
+#include "K2Node_CustomEvent.h"
 #include "K2Node_DynamicCast.h"
 #include "K2Node_Event.h"
+#include "K2Node_ExecutionSequence.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
 #include "K2Node_IfThenElse.h"
 #include "K2Node_MacroInstance.h"
+#include "K2Node_RemoveDelegate.h"
+#include "K2Node_Self.h"
 #include "K2Node_SpawnActorFromClass.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
@@ -18,7 +29,6 @@
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetArrayLibrary.h"
 #include "Kismet/KismetMathLibrary.h"
-#include "Kismet/KismetStringLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -33,9 +43,6 @@ namespace
 constexpr TCHAR Mount[] = TEXT("/Game/FixDorettaTogether/");
 constexpr TCHAR ManagerName[] = TEXT("BP_RepairManager");
 constexpr TCHAR InitName[] = TEXT("InitCave");
-
-// Park the original timer for longer than an Escort mission while independent clocks own it.
-constexpr TCHAR ParkedInterval[] = TEXT("86400.0");
 
 // Find a required pin while reporting the node and pin involved in an authoring failure.
 UEdGraphPin* Pin(UEdGraphNode* Node, const TCHAR* Name)
@@ -169,17 +176,11 @@ UEdGraphPin* Math(UEdGraph* Graph, const TCHAR* Name, UEdGraphPin* A, UEdGraphPi
 }
 
 // Add a member of the requested Blueprint type.
-void Member(UBlueprint* Blueprint, const TCHAR* Name, FName Category, UObject* Class = nullptr,
-    bool IsClockMap = false)
+void Member(UBlueprint* Blueprint, const TCHAR* Name, FName Category, UObject* Class = nullptr)
 {
     FEdGraphPinType Type;
     Type.PinCategory = Category;
     Type.PinSubCategoryObject = Class;
-    if (IsClockMap)
-    {
-        Type.ContainerType = EPinContainerType::Map;
-        Type.PinValueType.TerminalCategory = UEdGraphSchema_K2::PC_Float;
-    }
     check(FBlueprintEditorUtils::AddMemberVariable(Blueprint, FName(Name), Type));
 }
 
@@ -235,6 +236,85 @@ UK2Node_CallFunction* EditMap(UEdGraph* Graph, UEdGraphPin* Exec, const TCHAR* O
     return Edit;
 }
 
+// Look up a key in an object-keyed clock or session map.
+UK2Node_CallFunction* FindMap(UEdGraph* Graph, const TCHAR* Name, UEdGraphPin* Key)
+{
+    auto* Find = Call(Graph, UBlueprintMapLibrary::StaticClass(), TEXT("Map_Find"));
+    Wire(Read(Graph, Name), Find, TEXT("TargetMap"));
+    Wire(Key, Find, TEXT("Key"));
+    return Find;
+}
+
+// Create a local Blueprint event before building its dispatch and binding sites.
+UK2Node_CustomEvent* CustomEvent(UEdGraph* Graph, const TCHAR* Name)
+{
+    auto* Event = Node<UK2Node_CustomEvent>(Graph);
+    Event->CustomFunctionName = FName(Name);
+    Event->AllocateDefaultPins();
+    return Event;
+}
+
+// Invoke a generated event on the manager using its normal Blueprint self binding.
+UK2Node_CallFunction* CustomCall(UEdGraph* Graph, UEdGraphPin* Exec, const TCHAR* Name)
+{
+    auto* Call = Node<UK2Node_CallFunction>(Graph);
+    Call->FunctionReference.SetSelfMember(FName(Name));
+    Call->AllocateDefaultPins();
+    Wire(Exec, Call, TEXT("execute"));
+    return Call;
+}
+
+// Bind or remove only this manager's typed listener on an existing multicast event.
+UK2Node_BaseMCDelegate* WatchDelegate(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Target, UClass* Owner,
+    const TCHAR* Property, const TCHAR* EventName, bool Remove = false)
+{
+    auto* Self = Node<UK2Node_Self>(Graph);
+    Self->AllocateDefaultPins();
+    auto* Ref = Node<UK2Node_CreateDelegate>(Graph);
+    Ref->AllocateDefaultPins();
+    Wire(Pin(Self, TEXT("self")), Ref->GetObjectInPin());
+
+    UK2Node_BaseMCDelegate* Bind = Remove
+        ? static_cast<UK2Node_BaseMCDelegate*>(Node<UK2Node_RemoveDelegate>(Graph))
+        : Node<UK2Node_AddDelegate>(Graph);
+    Bind->DelegateReference.SetExternalMember(FName(Property), Owner);
+    Bind->AllocateDefaultPins();
+    Wire(Target, Bind, TEXT("self"));
+    Wire(Ref->GetDelegateOutPin(), Bind->GetDelegatePin());
+    Ref->SetFunction(FName(EventName));
+    Wire(Exec, Bind, TEXT("execute"));
+    return Bind;
+}
+
+// Route a synchronous completion after a graph that may terminate at several branches.
+UK2Node_ExecutionSequence* Sequence(UEdGraph* Graph, UEdGraphPin* Exec)
+{
+    auto* Part = Node<UK2Node_ExecutionSequence>(Graph);
+    Part->AllocateDefaultPins();
+    Wire(Exec, Part, TEXT("execute"));
+    return Part;
+}
+
+// Assign a literal for a Boolean graph field.
+UEdGraphPin* Flag(UEdGraph* Graph, UEdGraphPin* Exec, const TCHAR* Name, bool Value)
+{
+    auto* Set = Assign(Graph, Exec, Name, nullptr);
+    Pin(Set, Name)->DefaultValue = Value ? TEXT("true") : TEXT("false");
+    return Pin(Set, TEXT("then"));
+}
+
+// Make a pure Boolean inversion.
+UEdGraphPin* Not(UEdGraph* Graph, UEdGraphPin* Value)
+{
+    return Math(Graph, TEXT("Not_PreBool"), Value, nullptr);
+}
+
+// Make sure every prerequisite is true after its owning objects have been validated.
+UEdGraphPin* And(UEdGraph* Graph, UEdGraphPin* First, UEdGraphPin* Second)
+{
+    return Math(Graph, TEXT("BooleanAND"), First, Second);
+}
+
 // Use UE's standard inlined foreach macro to process each player exactly once.
 UK2Node_MacroInstance* ForEach(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Array)
 {
@@ -252,148 +332,57 @@ UK2Node_MacroInstance* ForEach(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* 
     return Loop;
 }
 
-// Claim the unique continuous Doretta interaction before recording any holds.
-void BindRepair(UEdGraph* Graph, UEdGraphPin* Exec)
-{
-    auto* Clear = EditMap(Graph, Exec, TEXT("Map_Clear"), TEXT("PreviousHolds"));
-    auto* FindDoretta = Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetActorOfClass"));
-    ClassLiteral(FindDoretta, TEXT("ActorClass"), AEscortMule::StaticClass());
-    Wire(Pin(Clear, TEXT("then")), FindDoretta, TEXT("execute"));
-    auto* Doretta = Pin(FindDoretta, TEXT("ReturnValue"));
-    auto* Found = Branch(Graph, Pin(FindDoretta, TEXT("then")), Valid(Graph, Doretta));
+#include "FdtConnection.inl"
+#include "FdtRepairTakeover.inl"
+#include "FdtRepairClocks.inl"
 
-    auto* Components = Call(Graph, AActor::StaticClass(), TEXT("K2_GetComponentsByClass"));
-    ClassLiteral(Components, TEXT("ComponentClass"), UContinuousUsableComponent::StaticClass());
-    Wire(Doretta, Components, TEXT("self"));
-    auto* Items = Pin(Components, TEXT("ReturnValue"));
-    auto* Length = Call(Graph, UKismetArrayLibrary::StaticClass(), TEXT("Array_Length"));
-    Wire(Items, Length, TEXT("TargetArray"));
-    auto* ExactlyOne = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("EqualEqual_IntInt"));
-    Wire(Pin(Length, TEXT("ReturnValue")), ExactlyOne, TEXT("A"));
-    Pin(ExactlyOne, TEXT("B"))->DefaultValue = TEXT("1");
-    auto* Unique = Branch(Graph, Pin(Found, TEXT("then")), Pin(ExactlyOne, TEXT("ReturnValue")));
-
-    auto* First = Call(Graph, UKismetArrayLibrary::StaticClass(), TEXT("Array_Get"));
-    Wire(Items, First, TEXT("TargetArray"));
-    auto* Usable = Cast(Graph, Pin(First, TEXT("Item")), UContinuousUsableComponent::StaticClass());
-    auto* UsableValid = Branch(Graph, Pin(Unique, TEXT("then")), Valid(Graph, Usable));
-    auto* Interval = Read(Graph, TEXT("TimeBetweenTicks"), UContinuousUsableComponent::StaticClass(), Usable);
-    auto* Positive = Branch(Graph, Pin(UsableValid, TEXT("then")), Math(Graph, TEXT("Greater_FloatFloat"), Interval, nullptr));
-    auto* SavePeriod = Assign(Graph, Pin(Positive, TEXT("then")), TEXT("Period"), Interval);
-    auto* SaveRepair = Assign(Graph, Pin(SavePeriod, TEXT("then")), TEXT("Repair"), Usable);
-    auto* Park = Assign(Graph, Pin(SaveRepair, TEXT("then")), TEXT("TimeBetweenTicks"), nullptr,
-        UContinuousUsableComponent::StaticClass(), Usable);
-    Pin(Park, TEXT("TimeBetweenTicks"))->DefaultValue = ParkedInterval;
-}
-
-// Build a unique clock key from the pawn identity and this specific press of its use key.
-UEdGraphPin* HoldKey(UEdGraph* Graph, UEdGraphPin* Player, UEdGraphPin* UseId)
-{
-    auto* Name = Call(Graph, UKismetSystemLibrary::StaticClass(), TEXT("GetObjectName"));
-    Wire(Player, Name, TEXT("Object"));
-    auto* Id = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("Conv_IntToString"));
-    Wire(UseId, Id, TEXT("InInt"));
-    auto* Prefix = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("Concat_StrStr"));
-    Wire(Pin(Name, TEXT("ReturnValue")), Prefix, TEXT("A"));
-    Pin(Prefix, TEXT("B"))->DefaultValue = TEXT(":");
-    auto* Key = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("Concat_StrStr"));
-    Wire(Pin(Prefix, TEXT("ReturnValue")), Key, TEXT("A"));
-    Wire(Pin(Id, TEXT("ReturnValue")), Key, TEXT("B"));
-    return Pin(Key, TEXT("ReturnValue"));
-}
-
-// Observe only authoritative holds on the exact repair component and replay its original callback.
-void ScanHolds(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Repair)
-{
-    auto* Clear = EditMap(Graph, Exec, TEXT("Map_Clear"), TEXT("CurrentHolds"));
-    auto* Players = Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetAllActorsOfClass"));
-    ClassLiteral(Players, TEXT("ActorClass"), APlayerCharacter::StaticClass());
-    Wire(Pin(Clear, TEXT("then")), Players, TEXT("execute"));
-    auto* Loop = ForEach(Graph, Pin(Players, TEXT("then")), Pin(Players, TEXT("OutActors")));
-    auto* Player = Cast(Graph, Pin(Loop, TEXT("Array Element")), APlayerCharacter::StaticClass());
-    auto* PlayerValid = Branch(Graph, Pin(Loop, TEXT("LoopBody")), Valid(Graph, Player));
-    auto* PlayerControlled = Call(Graph, APawn::StaticClass(), TEXT("IsPlayerControlled"));
-    Wire(Player, PlayerControlled, TEXT("self"));
-    auto* Controlled = Branch(Graph, Pin(PlayerValid, TEXT("then")), Pin(PlayerControlled, TEXT("ReturnValue")));
-    auto* IsAlive = Call(Graph, APlayerCharacter::StaticClass(), TEXT("IsAlive"));
-    Wire(Player, IsAlive, TEXT("self"));
-    auto* Alive = Branch(Graph, Pin(Controlled, TEXT("then")), Pin(IsAlive, TEXT("ReturnValue")));
-    auto* GetUse = Call(Graph, APlayerCharacter::StaticClass(), TEXT("GetUseComponent"));
-    Wire(Player, GetUse, TEXT("self"));
-    auto* Use = Pin(GetUse, TEXT("ReturnValue"));
-    auto* HasUse = Branch(Graph, Pin(Alive, TEXT("then")), Valid(Graph, Use));
-
-    auto* State = Node<UK2Node_BreakStruct>(Graph);
-    State->StructType = FCharacterUseState::StaticStruct();
-    State->AllocateDefaultPins();
-    Wire(Read(Graph, TEXT("State"), UCharacterUseComponent::StaticClass(), Use), State, TEXT("CharacterUseState"));
-    auto* IsRepair = Math(Graph, TEXT("EqualEqual_ObjectObject"), Pin(State, TEXT("ActiveUsable")), Repair);
-    auto* Repairing = Branch(Graph, Pin(HasUse, TEXT("then")), IsRepair);
-    auto* Key = HoldKey(Graph, Player, Pin(State, TEXT("UseId")));
-    auto* Find = Call(Graph, UBlueprintMapLibrary::StaticClass(), TEXT("Map_Find"));
-    Wire(Read(Graph, TEXT("PreviousHolds")), Find, TEXT("TargetMap"));
-    Wire(Key, Find, TEXT("Key"));
-    auto* Seen = Branch(Graph, Pin(Repairing, TEXT("then")), Pin(Find, TEXT("ReturnValue")));
-    auto* Now = Pin(Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetTimeSeconds")), TEXT("ReturnValue"));
-    auto* Period = Read(Graph, TEXT("Period"));
-    auto* DueAt = Pin(Find, TEXT("Value"));
-    auto* FirstDue = Math(Graph, TEXT("Add_FloatFloat"), Now, Period);
-    EditMap(Graph, Pin(Seen, TEXT("else")), TEXT("Map_Add"), TEXT("CurrentHolds"), Key, FirstDue);
-
-    auto* Due = Branch(Graph, Pin(Seen, TEXT("then")), Math(Graph, TEXT("GreaterEqual_FloatFloat"), Now, DueAt));
-    EditMap(Graph, Pin(Due, TEXT("else")), TEXT("Map_Add"), TEXT("CurrentHolds"), Key, DueAt);
-
-    // Retain phase after frame jitter. A long hitch skips missed pulses instead of healing in a burst.
-    auto* NextDue = Math(Graph, TEXT("Add_FloatFloat"), DueAt, Period);
-    auto* OnSchedule = Math(Graph, TEXT("Greater_FloatFloat"), NextDue, Now);
-    auto* NextAllowed = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("SelectFloat"));
-    Wire(NextDue, NextAllowed, TEXT("A"));
-    Wire(FirstDue, NextAllowed, TEXT("B"));
-    Wire(OnSchedule, NextAllowed, TEXT("bPickA"));
-    auto* Advance = EditMap(Graph, Pin(Due, TEXT("then")), TEXT("Map_Add"), TEXT("CurrentHolds"), Key,
-        Pin(NextAllowed, TEXT("ReturnValue")));
-
-    auto* Pulse = Node<UK2Node_CallDelegate>(Graph);
-    Pulse->DelegateReference.SetExternalMember(TEXT("UseTick"), UContinuousUsableComponent::StaticClass());
-    Pulse->AllocateDefaultPins();
-    Wire(Repair, Pulse, TEXT("self"));
-    Wire(Player, Pulse, TEXT("User"));
-    Wire(Pin(State, TEXT("Key")), Pulse, TEXT("Key"));
-    Wire(Pin(Advance, TEXT("then")), Pulse, TEXT("execute"));
-
-    Assign(Graph, Pin(Loop, TEXT("Completed")), TEXT("PreviousHolds"), Read(Graph, TEXT("CurrentHolds")));
-}
-
-// Create the mission-local scheduler and restore the stock timer when it relinquishes the component.
+// Generate one mission-local repair manager and unbind its listeners on teardown.
 UBlueprint* MakeManager()
 {
     auto* Manager = Blueprint(ManagerName);
     Member(Manager, TEXT("Repair"), UEdGraphSchema_K2::PC_Object, UContinuousUsableComponent::StaticClass());
-    Member(Manager, TEXT("Period"), UEdGraphSchema_K2::PC_Float);
-    Member(Manager, TEXT("PreviousHolds"), UEdGraphSchema_K2::PC_String, nullptr, true);
-    Member(Manager, TEXT("CurrentHolds"), UEdGraphSchema_K2::PC_String, nullptr, true);
+    Member(Manager, TEXT("RepairHealth"), UEdGraphSchema_K2::PC_Object, UHealthComponent::StaticClass());
+    Member(Manager, TEXT("StockUser"), UEdGraphSchema_K2::PC_Object, APlayerCharacter::StaticClass());
+    Member(Manager, TEXT("ClockMode"), UEdGraphSchema_K2::PC_Int);
+    for (const auto* Name : {TEXT("ObservedPeriod"), TEXT("LastHealth"), TEXT("StockAt"), TEXT("TrialUntil"), TEXT("ReplayBefore")})
+    {
+        Member(Manager, Name, UEdGraphSchema_K2::PC_Float);
+    }
+    for (const auto* Name : {TEXT("ClockConflict"), TEXT("StockPending"), TEXT("ContinuingHold"), TEXT("ReplayingRepair")})
+    {
+        Member(Manager, Name, UEdGraphSchema_K2::PC_Boolean);
+    }
+    DeclareClockMaps(Manager);
+    DeclareRepairSessionState(Manager);
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Manager);
+    MakeRepairSessionGraph(Manager);
+    RepairRosterEvents(Manager);
+    RepairClockEvents(Manager);
 
     auto* Main = Graph(Manager, TEXT("RepairClocks"));
     auto* Tick = Event(Main, TEXT("ReceiveTick"));
     auto* Authority = Server(Main, Pin(Tick, TEXT("then")));
+    auto* Ready = EnsureRepairRoster(Main, Pin(Authority, TEXT("then")));
     auto* Repair = Read(Main, TEXT("Repair"));
-    auto* Bound = Branch(Main, Pin(Authority, TEXT("then")), Valid(Main, Repair));
-    BindRepair(Main, Pin(Bound, TEXT("else")));
+    auto* Bound = Branch(Main, Ready, Valid(Main, Repair));
+    auto* Reset = Pin(Bound, TEXT("else"));
+    for (const auto* Name : PreviousClockFields)
+    {
+        Reset = Pin(EditMap(Main, Reset, TEXT("Map_Clear"), Name), TEXT("then"));
+    }
+    BindRepair(Main, Reset);
     ScanHolds(Main, Pin(Bound, TEXT("then")), Repair);
 
-    auto* Cleanup = Graph(Manager, TEXT("RestoreOriginalTimer"));
+    auto* Cleanup = Graph(Manager, TEXT("UnbindOnEndPlay"));
     auto* End = Event(Cleanup, TEXT("ReceiveEndPlay"));
-    auto* CleanupAuthority = Server(Cleanup, Pin(End, TEXT("then")));
+    auto* Shutdown = Sequence(Cleanup, Pin(End, TEXT("then")));
+    ReleaseClock(Cleanup, Pin(Shutdown, TEXT("then_0")), false);
+    UnbindRepairRoster(Cleanup, Pin(Shutdown, TEXT("then_1")));
+    auto* Then = Shutdown->CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, TEXT("then_2"));
     auto* HeldRepair = Read(Cleanup, TEXT("Repair"));
-    auto* StillBound = Branch(Cleanup, Pin(CleanupAuthority, TEXT("then")), Valid(Cleanup, HeldRepair));
-    auto* CurrentPeriod = Read(Cleanup, TEXT("TimeBetweenTicks"), UContinuousUsableComponent::StaticClass(), HeldRepair);
-    auto* Parked = Call(Cleanup, UKismetMathLibrary::StaticClass(), TEXT("EqualEqual_FloatFloat"));
-    Wire(CurrentPeriod, Parked, TEXT("A"));
-    Pin(Parked, TEXT("B"))->DefaultValue = ParkedInterval;
-    auto* OwnsTimer = Branch(Cleanup, Pin(StillBound, TEXT("then")), Pin(Parked, TEXT("ReturnValue")));
-    Assign(Cleanup, Pin(OwnsTimer, TEXT("then")), TEXT("TimeBetweenTicks"), Read(Cleanup, TEXT("Period")),
-        UContinuousUsableComponent::StaticClass(), HeldRepair);
+    auto* Existing = Branch(Cleanup, Then, Valid(Cleanup, HeldRepair));
+    WatchDelegate(Cleanup, Pin(Existing, TEXT("then")), HeldRepair, UContinuousUsableComponent::StaticClass(),
+        TEXT("UseTick"), TEXT("OnStockRepairTick"), true);
 
     Save(Manager, true);
     return Manager;
