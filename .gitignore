@@ -1,0 +1,12 @@
+# Keep generated editor assets, test evidence and candidate binaries local.
+/agent/
+/dist/
+/MEMORY.md
+/engine/FSD/Build/
+/engine/FSD/Content/
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+*.sln
+.vs/

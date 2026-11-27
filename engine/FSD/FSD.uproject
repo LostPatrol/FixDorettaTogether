@@ -1,0 +1,9 @@
+{
+    "FileVersion": 3,
+    "EngineAssociation": "4.27",
+    "Category": "DRG Mod Development",
+    "Description": "Editor-only authoring project for the FixDorettaTogether Blueprint Pak.",
+    "Modules": [
+        { "Name": "FSD", "Type": "Runtime", "LoadingPhase": "Default" }
+    ]
+}
