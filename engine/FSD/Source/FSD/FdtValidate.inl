@@ -6,18 +6,16 @@
 #include "EngineUtils.h"
 #include "GameFramework/WorldSettings.h"
 
-// Register the stand-in stock component in the regular engine component tick pipeline.
+// Match the Shipping usable's disabled component tick during a hold.
 UFdtStockRepairComponent::UFdtStockRepairComponent()
 {
-    PrimaryComponentTick.bCanEverTick = true;
-    PrimaryComponentTick.bStartWithTickEnabled = true;
+    PrimaryComponentTick.bCanEverTick = false;
+    PrimaryComponentTick.bStartWithTickEnabled = false;
 }
 
 // Simulate a stock shared timer that selects one repairer for each native pulse.
-void UFdtStockRepairComponent::TickComponent(float DeltaTime, ELevelTick TickType,
-    FActorComponentTickFunction* ThisTickFunction)
+void UFdtStockRepairComponent::AdvanceStockClock(float DeltaTime)
 {
-    Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
     for (TActorIterator<APlayerCharacter> It(GetWorld()); It; ++It)
     {
         auto* Player = *It;
@@ -28,18 +26,12 @@ void UFdtStockRepairComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
         if (StockElapsed >= TimeBetweenTicks)
         {
             StockElapsed -= TimeBetweenTicks;
-            EmitStockPulse(Player, Use.Key);
+            TGuardValue<bool> StockDispatch(bEmittingStock, true);
+            UseTick.Broadcast(bAnonymousStock ? nullptr : Player, Use.Key);
         }
         return;
     }
     StockElapsed = 0.0f;
-}
-
-// Deliver a native pulse even when a test has parked component ticking.
-void UFdtStockRepairComponent::EmitStockPulse(APlayerCharacter* Player, EInputKeys Key)
-{
-    TGuardValue<bool> StockDispatch(bEmittingStock, true);
-    UseTick.Broadcast(Player, Key);
 }
 
 // Model Doretta with a continuous usable that receives a native repair subscriber.
@@ -52,11 +44,14 @@ AFdtRepairFixture::AFdtRepairFixture()
 // Record the player, timing and dispatch source for every call of the stock delegate.
 void AFdtRepairFixture::OnRepair(APlayerCharacter* User, EInputKeys Key)
 {
-    Pulses.Add({ User, Key, GetWorld()->GetTimeSeconds(), Repair->bEmittingStock });
-    if (Repair->bEmittingStock || (Repair->bApplyReplayRepair && User != Repair->RejectReplayUser))
+    auto* Health = FindComponentByClass<UHealthComponent>();
+    check(Health);
+    const float Before = Health->GetHealth();
+    if (Repair->bEmittingStock || User != Repair->RejectReplayUser)
     {
-        GetHealthComponent()->HealFixture(1.0f);
+        Health->HealFixture(bUnderAttack ? HealPerTickUnderAttack : HealPerTickNormal);
     }
+    Pulses.Add({ User, Key, GetWorld()->GetTimeSeconds(), Repair->bEmittingStock, Health->GetHealth() - Before });
 }
 
 namespace
@@ -65,6 +60,7 @@ namespace
 constexpr float FixtureStep = 1.0f / 16.0f;
 // Fixture stock interval, eight steps; arming waits are allowed several intervals.
 constexpr int32 StockSteps = 8;
+// Allow several ordinary intervals when testing recovery from a refused replay.
 constexpr int32 MaxArmSteps = 8 * StockSteps;
 
 // Own the transient gameplay world and the authoritative game state.
@@ -72,6 +68,8 @@ struct FTestWorld
 {
     UWorld* World = nullptr;
     AFSDGameState* GameState = nullptr;
+    // Disable the shared source when validating holds without any observed native pulses.
+    bool bDriveStockClock = true;
 
     // Initialize Actor BeginPlay without requiring the game's level or its GameMode.
     FTestWorld()
@@ -99,6 +97,11 @@ struct FTestWorld
         {
             ++GFrameCounter;
             World->Tick(LEVELTICK_All, FixtureStep);
+            if (!bDriveStockClock) { continue; }
+            for (TActorIterator<AFdtRepairFixture> It(World); It; ++It)
+            {
+                It->Repair->AdvanceStockClock(FixtureStep);
+            }
         }
     }
 
@@ -192,9 +195,11 @@ bool ValidateSolo(UClass* InitClass, UClass* ManagerClass)
             ++Managers;
         }
         if (!Require(Managers == (WithMod ? 1 : 0), TEXT("InitCave spawns one manager")) ||
-            !Require(Doretta->Repair->IsComponentTickEnabled() && Doretta->Repair->TimeBetweenTicks == 0.5f &&
+            !Require(!Doretta->GetHealthComponent() && !Doretta->Repair->IsComponentTickEnabled() &&
+                Doretta->Repair->TimeBetweenTicks == 0.5f &&
                 Pulses(Doretta, true, Solo) == 3 && Pulses(Doretta, false) == 0 &&
-                Doretta->GetHealthComponent()->GetHealth() == 103.0f, TEXT("solo exactly matches stock cadence and amount")))
+                Doretta->FindComponentByClass<UHealthComponent>()->GetHealth() == 103.0f,
+                TEXT("solo exactly matches stock cadence and amount")))
         {
             return false;
         }
@@ -204,20 +209,94 @@ bool ValidateSolo(UClass* InitClass, UClass* ManagerClass)
 
 // Start two valid holds at distinct phases, with a stock pulse and health increase first.
 bool StartCoop(FTestWorld& Test, UClass* InitClass, AFdtRepairFixture*& Doretta,
-    APlayerCharacter*& PlayerA, APlayerCharacter*& PlayerB)
+    APlayerCharacter*& PlayerA, APlayerCharacter*& PlayerB, bool AnonymousStock = false)
 {
     Doretta = Test.World->SpawnActor<AFdtRepairFixture>();
     PlayerA = Test.Player(0.0f);
     PlayerB = Test.Player(1000.0f);
     if (!Require(Doretta && PlayerA && PlayerB, TEXT("cooperative fixture actors"))) { return false; }
+    Doretta->Repair->bAnonymousStock = AnonymousStock;
     Test.World->SpawnActor<AActor>(InitClass);
     Hold(PlayerA, Doretta->Repair, 1);
-    if (!Require(Test.Until([&] { return Pulses(Doretta, true, PlayerA) >= 2; }), TEXT("native pulses before takeover")))
+    if (!Require(Test.Until([&] { return Pulses(Doretta, true) >= 2; }), TEXT("native pulses before takeover")))
     {
         return false;
     }
     Test.Step(3);
     Hold(PlayerB, Doretta->Repair, 1, EInputKeys::Mine);
+    return true;
+}
+
+// Follow the two first deadlines across the solo-to-cooperative handoff, including the scan frame.
+bool ValidateFirstPulses(FTestWorld& Test, AFdtRepairFixture* Doretta, APlayerCharacter* PlayerA, APlayerCharacter* PlayerB)
+{
+    // StartCoop leaves both keys down between world ticks after two successful native pulses.
+    const float ExpectedA = Doretta->Pulses.Last().Time + Doretta->Repair->TimeBetweenTicks;
+    const float ExpectedB = Test.World->GetTimeSeconds() + FixtureStep + Doretta->Repair->TimeBetweenTicks;
+    const int32 Start = Doretta->Pulses.Num();
+    Test.Step(StockSteps + 1);
+    int32 Paid = 0;
+    for (int32 Index = Start; Index < Doretta->Pulses.Num(); ++Index)
+    {
+        const auto& Pulse = Doretta->Pulses[Index];
+        if (Pulse.Healed == 0.0f) { continue; }
+        const bool OnSchedule = (Pulse.Player == PlayerA && Pulse.Time == ExpectedA) ||
+            (Pulse.Player == PlayerB && Pulse.Time == ExpectedB);
+        if (!Require(!Pulse.bStock && OnSchedule && Pulse.Healed == 1.0f,
+            TEXT("first cooperative pulses preserve A's native phase and B's full first hold interval"))) { return false; }
+        ++Paid;
+    }
+    return Require(Paid == 2 && Pulses(Doretta, false, PlayerA) == 1 && Pulses(Doretta, false, PlayerB) == 1,
+        TEXT("exactly one repair per player across the initial handoff"));
+}
+
+// An anonymous native pulse still identifies the solo hold's already-paid interval.
+bool ValidateAnonymousHandoff(UClass* InitClass)
+{
+    FTestWorld Test;
+    AFdtRepairFixture* Doretta = nullptr;
+    APlayerCharacter* PlayerA = nullptr;
+    APlayerCharacter* PlayerB = nullptr;
+    return StartCoop(Test, InitClass, Doretta, PlayerA, PlayerB, true) && ValidateFirstPulses(Test, Doretta, PlayerA, PlayerB);
+}
+
+// An extended silent solo hold must preserve its phase without banking missed periods.
+bool ValidateSilentHandoff(UClass* InitClass)
+{
+    FTestWorld Test;
+    Test.bDriveStockClock = false;
+    auto* Doretta = Test.World->SpawnActor<AFdtRepairFixture>();
+    auto* PlayerA = Test.Player(0.0f);
+    auto* PlayerB = Test.Player(1000.0f);
+    if (!Require(Doretta && PlayerA && PlayerB, TEXT("silent handoff fixture actors"))) { return false; }
+    Test.World->SpawnActor<AActor>(InitClass);
+    Test.Step(2); // Bind the manager before timing either press.
+    Hold(PlayerA, Doretta->Repair, 1);
+    const float ObservedA = Test.World->GetTimeSeconds() + FixtureStep;
+    // Five frames beyond four periods separates A's next ordinary deadline from B's first.
+    constexpr int32 SoloFrames = 4 * StockSteps + 5;
+    Test.Step(SoloFrames);
+    Hold(PlayerB, Doretta->Repair, 1);
+    Test.Step();
+    const float ObservedB = Test.World->GetTimeSeconds();
+    if (!Require(Doretta->Pulses.Num() == 0, TEXT("silent solo never banks an immediate handoff repair"))) { return false; }
+    constexpr int32 Cycles = 3;
+    Test.Step(Cycles * StockSteps);
+    if (!Require(Doretta->Pulses.Num() == 2 * Cycles, TEXT("silent handoff pays exactly once per repairer per cycle")))
+    {
+        return false;
+    }
+    const float Period = Doretta->Repair->TimeBetweenTicks;
+    for (int32 Cycle = 0; Cycle < Cycles; ++Cycle)
+    {
+        const auto& A = Doretta->Pulses[2 * Cycle];
+        const auto& B = Doretta->Pulses[2 * Cycle + 1];
+        const float ExpectedA = ObservedA + (SoloFrames / StockSteps + 1 + Cycle) * Period;
+        const float ExpectedB = ObservedB + (1 + Cycle) * Period;
+        if (!Require(A.Player == PlayerA && A.Time == ExpectedA && A.Healed == 1.0f &&
+            B.Player == PlayerB && B.Time == ExpectedB && B.Healed == 1.0f,
+            TEXT("without a stock witness both repairers keep their original start phases"))) { return false; }
+    }
     return true;
 }
 
@@ -229,6 +308,7 @@ bool ValidateCoop(UClass* InitClass)
     APlayerCharacter* PlayerA = nullptr;
     APlayerCharacter* PlayerB = nullptr;
     if (!StartCoop(Test, InitClass, Doretta, PlayerA, PlayerB)) { return false; }
+    if (!ValidateFirstPulses(Test, Doretta, PlayerA, PlayerB)) { return false; }
     if (!Require(Test.Until([&] { return Pulses(Doretta, false, PlayerA) >= 3 && Pulses(Doretta, false, PlayerB) >= 3; }),
         TEXT("each cooperative hold applies separate replay pulses"))) { return false; }
 
@@ -245,6 +325,19 @@ bool ValidateCoop(UClass* InitClass)
         TimesA.Last() != TimesB.Last();
     if (!Require(SeparatePhases && !Doretta->Repair->IsComponentTickEnabled() && Doretta->Repair->TimeBetweenTicks == 0.5f,
         TEXT("distinct repeating deadlines without modifying stock interval"))) { return false; }
+
+    auto* Health = Doretta->FindComponentByClass<UHealthComponent>();
+    const float BeforeCoop = Health->GetHealth();
+    const int32 OriginalBefore = Pulses(Doretta, true);
+    Test.Step(3 * StockSteps);
+    if (!Require(Pulses(Doretta, true) == OriginalBefore + 3 && Health->GetHealth() == BeforeCoop + 6.0f,
+        TEXT("native timer still fires; only the two independent holds increase health"))) { return false; }
+    Doretta->bUnderAttack = true;
+    const float BeforeAttack = Health->GetHealth();
+    Test.Step(2 * StockSteps);
+    if (!Require(Health->GetHealth() == BeforeAttack + 2.0f,
+        TEXT("stock under-attack amount applies to both independent repairers"))) { return false; }
+    Doretta->bUnderAttack = false;
 
     auto* Controller = ::CastChecked<APlayerController>(PlayerB->GetController());
     auto* PlayerState = ::CastChecked<AFSDPlayerState>(Controller->PlayerState);
@@ -286,74 +379,78 @@ bool ValidateCoop(UClass* InitClass)
 
     Hold(PlayerA, nullptr, 1);
     Test.Step(2);
-    return Require(Doretta->Repair->IsComponentTickEnabled() && Doretta->Repair->TimeBetweenTicks == 0.5f,
-        TEXT("empty live repair session restores the original component tick"));
+    return Require(!Doretta->Repair->IsComponentTickEnabled() && Doretta->HealPerTickNormal == 1.0f &&
+        Doretta->HealPerTickUnderAttack == 0.5f && Doretta->Repair->TimeBetweenTicks == 0.5f,
+        TEXT("empty live repair session restores both original amounts"));
 }
 
-// Exercise separate fallback triggers against the independently ticking stock fixture.
-bool ValidateFallback(UClass* InitClass, UClass* ManagerClass)
+// Verify phase continuity when the original repairer leaves and at a full segment.
+bool ValidateTransitions(UClass* InitClass)
 {
-    enum class EExit { NativeDuringTrial, NativePulse, ReplayNoHeal, PlayerNoHeal, ChangedInterval, ExternalEnable, EndPlay };
-    for (const EExit Exit : { EExit::NativeDuringTrial, EExit::NativePulse, EExit::ReplayNoHeal, EExit::PlayerNoHeal,
-        EExit::ChangedInterval, EExit::ExternalEnable, EExit::EndPlay })
-    {
-        FTestWorld Test;
-        AFdtRepairFixture* Doretta = nullptr;
-        APlayerCharacter* PlayerA = nullptr;
-        APlayerCharacter* PlayerB = nullptr;
-        if (!StartCoop(Test, InitClass, Doretta, PlayerA, PlayerB)) { return false; }
+    FTestWorld Test;
+    AFdtRepairFixture* Doretta = nullptr;
+    APlayerCharacter* PlayerA = nullptr;
+    APlayerCharacter* PlayerB = nullptr;
+    if (!StartCoop(Test, InitClass, Doretta, PlayerA, PlayerB)) { return false; }
+    if (!Require(Test.Until([&] { return Pulses(Doretta, false, PlayerB) >= 2; }),
+        TEXT("staggered player B establishes a recurring deadline"))) { return false; }
 
-        auto* Repair = Doretta->Repair;
-        if (Exit == EExit::NativeDuringTrial)
-        {
-            if (!Require(Test.Until([&] { return !Repair->IsComponentTickEnabled(); }), TEXT("entered the reversible trial")))
-            {
-                return false;
-            }
-            Repair->EmitStockPulse(PlayerA, EInputKeys::Use);
-            Test.Step(2 * StockSteps);
-            if (!Require(Repair->IsComponentTickEnabled() && Pulses(Doretta, false) == 0,
-                TEXT("a native timer surviving the trial prevents any replay"))) { return false; }
-            continue;
-        }
-        Repair->bApplyReplayRepair = Exit != EExit::ReplayNoHeal;
-        if (!Require(Test.Until([&] { return Pulses(Doretta, false) > 0; }), TEXT("fallback fixture attempted a replay")))
-        {
-            return false;
-        }
-        if (Exit != EExit::ReplayNoHeal && !Require(!Repair->IsComponentTickEnabled(), TEXT("fallback starts with an active lease")))
-        {
-            return false;
-        }
-        switch (Exit)
-        {
-            case EExit::NativeDuringTrial: checkNoEntry(); break;
-            case EExit::NativePulse: Repair->EmitStockPulse(PlayerA, EInputKeys::Use); break;
-            case EExit::ReplayNoHeal: break;
-            case EExit::PlayerNoHeal:
-                Repair->RejectReplayUser = PlayerB;
-                if (!Require(Test.Until([&] { return Repair->IsComponentTickEnabled(); }),
-                    TEXT("later replay missed health for another player and aborted the lease"))) { return false; }
-                break;
-            case EExit::ChangedInterval: Repair->TimeBetweenTicks = 0.75f; break;
-            case EExit::ExternalEnable: Repair->SetComponentTickEnabled(true); break;
-            case EExit::EndPlay:
-                for (TActorIterator<AActor> It(Test.World, ManagerClass); It; ++It) { It->Destroy(); }
-                break;
-        }
-        Test.Step();
-        if (!Require(Repair->IsComponentTickEnabled(), TEXT("fallback restores stock ticking")) ||
-            !Require(Repair->TimeBetweenTicks == (Exit == EExit::ChangedInterval ? 0.75f : 0.5f),
-                TEXT("fallback preserves original or external interval"))) { return false; }
+    auto* Health = Doretta->FindComponentByClass<UHealthComponent>();
+    const float LastB = Test.World->GetTimeSeconds();
+    const float Before = Health->GetHealth();
+    Test.Step(2);
+    Hold(PlayerA, nullptr, 1);
+    Test.Step(StockSteps - 3);
+    if (!Require(Health->GetHealth() == Before, TEXT("remaining player retains the unelapsed part of their interval"))) { return false; }
+    Test.Step();
+    const int32 LastPulse = Doretta->Pulses.FindLastByPredicate([PlayerB](const FFdtRepairPulse& Pulse) {
+        return Pulse.Player == PlayerB && Pulse.Healed > 0;
+    });
+    if (!Require(LastPulse != INDEX_NONE && Doretta->Pulses[LastPulse].Time == LastB + StockSteps * FixtureStep &&
+        Health->GetHealth() == Before + 1.0f,
+        TEXT("first player leaving preserves the second player's next repair"))) { return false; }
 
-        const int32 StockBefore = Pulses(Doretta, true);
-        const int32 ReplaysBefore = Pulses(Doretta, false);
-        Hold(PlayerB, nullptr, 1);
-        Test.Step(2 * StockSteps);
-        if (!Require(Pulses(Doretta, true) > StockBefore && Pulses(Doretta, false) == ReplaysBefore,
-            TEXT("stock takes over without duplicate replays after fallback"))) { return false; }
-    }
-    return true;
+    Hold(PlayerA, Doretta->Repair, 2);
+    Health->HealFixture(1000.0f);
+    const float Full = Health->GetHealth();
+    Test.Step(4 * StockSteps);
+    if (!Require(Health->GetHealth() == Full, TEXT("overlapping holds respect the full segment cap"))) { return false; }
+    Health->HealFixture(-10.0f);
+    if (!Require(Test.Until([&] { return Health->GetHealth() > Full - 10.0f; }),
+        TEXT("continuing holds resume when the segment takes damage"))) { return false; }
+    const float AfterDamage = Health->GetHealth();
+    Test.Step(2 * StockSteps);
+    return Require(Health->GetHealth() == AfterDamage + 4.0f, TEXT("no saved-up burst after a full segment"));
+}
+
+// Exercise recovery after a refused replay and teardown during a live cooperative session.
+bool ValidateRecovery(UClass* InitClass, UClass* ManagerClass)
+{
+    FTestWorld Test;
+    AFdtRepairFixture* Doretta = nullptr;
+    APlayerCharacter* PlayerA = nullptr;
+    APlayerCharacter* PlayerB = nullptr;
+    if (!StartCoop(Test, InitClass, Doretta, PlayerA, PlayerB)) { return false; }
+    if (!Require(Test.Until([&] { return Pulses(Doretta, false, PlayerB) > 0; }),
+        TEXT("recovery fixture establishes both independent holds"))) { return false; }
+    const int32 BeforeRefusal = Pulses(Doretta, false, PlayerB);
+    Doretta->Repair->RejectReplayUser = PlayerB;
+    if (!Require(Test.Until([&] { return Pulses(Doretta, false, PlayerB) > BeforeRefusal; }),
+        TEXT("refusal delivered to an active repairer"))) { return false; }
+    Doretta->Repair->RejectReplayUser = nullptr;
+    const int32 AfterRefusal = Pulses(Doretta, false, PlayerB);
+    if (!Require(Test.Until([&] { return Pulses(Doretta, false, PlayerB) >= AfterRefusal + 2; }),
+        TEXT("one refused replay does not disable the vehicle for the mission"))) { return false; }
+
+    for (TActorIterator<AActor> It(Test.World, ManagerClass); It; ++It) { It->Destroy(); }
+    if (!Require(Doretta->HealPerTickNormal == 1.0f && Doretta->HealPerTickUnderAttack == 0.5f,
+        TEXT("destroying the manager returns both repair amounts to their original values"))) { return false; }
+    auto* Health = Doretta->FindComponentByClass<UHealthComponent>();
+    const float BeforeStock = Health->GetHealth();
+    const int32 BeforeRemoval = Pulses(Doretta, false);
+    Test.Step(2 * StockSteps);
+    return Require(Pulses(Doretta, false) == BeforeRemoval && Health->GetHealth() == BeforeStock + 2.0f,
+        TEXT("independent original clock resumes normal healing after teardown"));
 }
 
 // Admit three late players to a running two-seat lease and check all five accrue separately.
@@ -403,7 +500,8 @@ bool Validate()
     auto* InitClass = LoadAssetClass(InitName);
     auto* ManagerClass = LoadAssetClass(ManagerName);
     return Require(InitClass && ManagerClass, TEXT("serialized startup and manager classes")) &&
-        ValidateSolo(InitClass, ManagerClass) && ValidateCoop(InitClass) && ValidateFallback(InitClass, ManagerClass) &&
-        ValidateExpandedRoster(InitClass);
+        ValidateSolo(InitClass, ManagerClass) && ValidateCoop(InitClass) && ValidateAnonymousHandoff(InitClass) &&
+        ValidateSilentHandoff(InitClass) && ValidateTransitions(InitClass) &&
+        ValidateRecovery(InitClass, ManagerClass) && ValidateExpandedRoster(InitClass);
 }
 }

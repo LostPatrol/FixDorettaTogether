@@ -52,10 +52,10 @@ AFSDPawn::AFSDPawn()
     FixtureHealth = CreateDefaultSubobject<UHealthComponent>(TEXT("FixtureHealth"));
 }
 
-// Return the fixture component through the name used by production Blueprints.
+// The shipped Drilldozer owns health but its inherited Pawn accessor returns null.
 UHealthComponentBase* AFSDPawn::GetHealthComponent() const
 {
-    return FixtureHealth;
+    return nullptr;
 }
 
 // Give the graph the same component endpoint that it queries on a stock character.

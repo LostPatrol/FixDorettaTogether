@@ -11,6 +11,8 @@ struct FFdtRepairPulse
     EInputKeys Key = EInputKeys::Use;
     float Time = 0.0f;
     bool bStock = false;
+    // Actual health delta after the original repair callback.
+    float Healed = 0.0f;
 };
 
 UCLASS()
@@ -19,26 +21,23 @@ class UFdtStockRepairComponent : public UContinuousUsableComponent
     GENERATED_BODY()
 
 public:
-    // Model a shared stock pulse source controlled by the engine's component tick flag.
+    // Match the live usable, which accepts interactions with its component tick disabled.
     UFdtStockRepairComponent();
 
-    // Drive one native repair clock for the current stock-selected user.
-    void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
-
-    // Simulate a stock callback that bypasses component ticking, such as a pending timer.
-    void EmitStockPulse(APlayerCharacter* Player, EInputKeys Key);
+    // Advance the independent shared clock for the current stock-selected user.
+    void AdvanceStockClock(float DeltaTime);
 
     // Distinguish stock and replay at the common delegate subscriber.
     bool bEmittingStock = false;
 
-    // Let tests mimic a game callback that no longer heals when manually replayed.
-    bool bApplyReplayRepair = true;
+    // Some stock notifications may omit the active player while still healing the vehicle.
+    bool bAnonymousStock = false;
 
-    // Allow a verified replay for one player to hide a failed replay for another.
+    // Let one replay fail transiently without affecting the real shared clock.
     APlayerCharacter* RejectReplayUser = nullptr;
 
 private:
-    // Time accrued by the shared fixture clock while it can tick.
+    // Time accrued by the independent stock clock during a continuous hold.
     float StockElapsed = 0.0f;
 };
 
@@ -61,4 +60,7 @@ public:
 
     // Pulses received through the original delegate, in order of dispatch.
     TArray<FFdtRepairPulse> Pulses;
+
+    // Select the alternative stock repair amount while Doretta is under attack.
+    bool bUnderAttack = false;
 };

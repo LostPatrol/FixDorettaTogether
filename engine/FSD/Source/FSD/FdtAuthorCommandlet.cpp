@@ -343,12 +343,13 @@ UBlueprint* MakeManager()
     Member(Manager, TEXT("Repair"), UEdGraphSchema_K2::PC_Object, UContinuousUsableComponent::StaticClass());
     Member(Manager, TEXT("RepairHealth"), UEdGraphSchema_K2::PC_Object, UHealthComponent::StaticClass());
     Member(Manager, TEXT("StockUser"), UEdGraphSchema_K2::PC_Object, APlayerCharacter::StaticClass());
-    Member(Manager, TEXT("ClockMode"), UEdGraphSchema_K2::PC_Int);
-    for (const auto* Name : {TEXT("ObservedPeriod"), TEXT("LastHealth"), TEXT("StockAt"), TEXT("TrialUntil"), TEXT("ReplayBefore")})
+    Member(Manager, TEXT("RepairOwner"), UEdGraphSchema_K2::PC_Object, AEscortMule::StaticClass());
+    for (const auto* Name : {TEXT("ObservedPeriod"), TEXT("StockAt"), TEXT("RetryAfter"), TEXT("ReplayBefore"),
+        TEXT("NormalAmount"), TEXT("UnderAttackAmount")})
     {
         Member(Manager, Name, UEdGraphSchema_K2::PC_Float);
     }
-    for (const auto* Name : {TEXT("ClockConflict"), TEXT("StockPending"), TEXT("ContinuingHold"), TEXT("ReplayingRepair")})
+    for (const auto* Name : {TEXT("Cooperative"), TEXT("StockPending"), TEXT("ContinuingHold")})
     {
         Member(Manager, Name, UEdGraphSchema_K2::PC_Boolean);
     }
@@ -364,7 +365,7 @@ UBlueprint* MakeManager()
     auto* Authority = Server(Main, Pin(Tick, TEXT("then")));
     auto* Ready = EnsureRepairRoster(Main, Pin(Authority, TEXT("then")));
     auto* Repair = Read(Main, TEXT("Repair"));
-    auto* Bound = Branch(Main, Ready, Valid(Main, Repair));
+    auto* Bound = Branch(Main, Ready, And(Main, Valid(Main, Repair), Valid(Main, Read(Main, TEXT("RepairHealth")))));
     auto* Reset = Pin(Bound, TEXT("else"));
     for (const auto* Name : PreviousClockFields)
     {
@@ -376,7 +377,7 @@ UBlueprint* MakeManager()
     auto* Cleanup = Graph(Manager, TEXT("UnbindOnEndPlay"));
     auto* End = Event(Cleanup, TEXT("ReceiveEndPlay"));
     auto* Shutdown = Sequence(Cleanup, Pin(End, TEXT("then")));
-    ReleaseClock(Cleanup, Pin(Shutdown, TEXT("then_0")), false);
+    CustomCall(Cleanup, Pin(Shutdown, TEXT("then_0")), TEXT("ReleaseRepairClock"));
     UnbindRepairRoster(Cleanup, Pin(Shutdown, TEXT("then_1")));
     auto* Then = Shutdown->CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, TEXT("then_2"));
     auto* HeldRepair = Read(Cleanup, TEXT("Repair"));

@@ -177,4 +177,13 @@ UCLASS(Blueprintable)
 class AEscortMule : public AFSDPawn
 {
     GENERATED_BODY()
+
+public:
+    // Stock repair amount selected by Doretta outside combat.
+    UPROPERTY(BlueprintReadWrite)
+    float HealPerTickNormal = 1.0f;
+
+    // Stock repair amount selected by Doretta under attack.
+    UPROPERTY(BlueprintReadWrite)
+    float HealPerTickUnderAttack = 0.5f;
 };

@@ -99,21 +99,36 @@ void CollectHold(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Player, UEdGra
     auto* FirstDue = Math(Graph, TEXT("Add_FloatFloat"), Now(Graph), Period);
     auto* Due = PickDeadline(Graph, Existing, Pin(Deadline, TEXT("Value")), FirstDue);
     auto* WasStockUser = Math(Graph, TEXT("EqualEqual_ObjectObject"), Player, Read(Graph, TEXT("StockUser")));
-    auto* AlreadyCredited = And(Graph, WasStockUser, Read(Graph, TEXT("StockPending")));
+    // A null sender can still credit the only pawn holding the repair before this frame.
+    auto* PreviousCount = Call(Graph, UBlueprintMapLibrary::StaticClass(), TEXT("Map_Length"));
+    Wire(Read(Graph, TEXT("PreviousHolds")), PreviousCount, TEXT("TargetMap"));
+    auto* WasSolo = And(Graph, Existing, IntCompare(Graph, TEXT("EqualEqual_IntInt"),
+        Pin(PreviousCount, TEXT("ReturnValue")), TEXT("1")));
+    auto* Unattributed = And(Graph, WasSolo, Not(Graph, Valid(Graph, Read(Graph, TEXT("StockUser")))));
+    auto* Credited = Math(Graph, TEXT("BooleanOR"), WasStockUser, Unattributed);
+    auto* AlreadyCredited = And(Graph, Credited, Read(Graph, TEXT("StockPending")));
     auto* AfterStock = Math(Graph, TEXT("Add_FloatFloat"), Read(Graph, TEXT("StockAt")), Period);
     EditMap(Graph, Pin(Continue, TEXT("then_1")), TEXT("Map_Add"), TEXT("CurrentHolds"), Player,
         PickDeadline(Graph, AlreadyCredited, AfterStock, Due));
 }
 
-// Replay one due hold, checking its real session again before invoking the native repair delegate.
-void ReplayHold(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Player, UEdGraphPin* Repair)
+// Advance each phase even in solo mode; only cooperative deadlines invoke a repair.
+void ProcessDeadline(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Player, UEdGraphPin* Repair)
 {
-    auto* Armed = Branch(Graph, Exec, Not(Graph, ClockIs(Graph, StockClock)));
     auto* Account = FindMap(Graph, TEXT("CurrentHolds"), Player);
     auto* DueAt = Pin(Account, TEXT("Value"));
     auto* DueNow = Math(Graph, TEXT("GreaterEqual_FloatFloat"), Now(Graph), DueAt);
-    auto* Due = Branch(Graph, Pin(Armed, TEXT("then")), And(Graph, Pin(Account, TEXT("ReturnValue")), DueNow));
-    const auto Hold = ActiveRepair(Graph, Pin(Due, TEXT("then")), Player, Repair);
+    auto* Due = Branch(Graph, Exec, And(Graph, Pin(Account, TEXT("ReturnValue")), DueNow));
+
+    // Skip elapsed cycles after a hitch while retaining this player's original phase.
+    auto* Period = Read(Graph, TEXT("ObservedPeriod"));
+    auto* Late = Math(Graph, TEXT("Subtract_FloatFloat"), Now(Graph), DueAt);
+    auto* Remainder = Math(Graph, TEXT("Percent_FloatFloat"), Late, Period);
+    auto* Remaining = Math(Graph, TEXT("Subtract_FloatFloat"), Period, Remainder);
+    auto* Following = Math(Graph, TEXT("Add_FloatFloat"), Now(Graph), Remaining);
+    auto* Advance = EditMap(Graph, Pin(Due, TEXT("then")), TEXT("Map_Add"), TEXT("CurrentHolds"), Player, Following);
+    auto* Armed = Branch(Graph, Pin(Advance, TEXT("then")), Read(Graph, TEXT("Cooperative")));
+    const auto Hold = ActiveRepair(Graph, Pin(Armed, TEXT("then")), Player, Repair);
     const auto Seat = EligiblePlayer(Graph, Hold.Exec, Player);
     auto* SameUse = Math(Graph, TEXT("EqualEqual_IntInt"), Hold.UseId,
         Pin(FindMap(Graph, TEXT("CurrentUseIds"), Player), TEXT("Value")));
@@ -122,12 +137,10 @@ void ReplayHold(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Player, UEdGrap
     auto* SameEpoch = Math(Graph, TEXT("EqualEqual_IntInt"), Pin(FindMap(Graph, TEXT("SessionEpochs"), Seat.PlayerState), TEXT("Value")),
         Pin(FindMap(Graph, TEXT("CurrentEpochs"), Player), TEXT("Value")));
     auto* Current = Branch(Graph, Seat.AcceptedExec, And(Graph, SameUse, And(Graph, SameSession, SameEpoch)));
-    auto* HealthValid = Branch(Graph, Pin(Current, TEXT("then")), Valid(Graph, Read(Graph, TEXT("RepairHealth"))));
-    ReleaseClock(Graph, Pin(HealthValid, TEXT("else")), true);
-    auto* CanHeal = Branch(Graph, Pin(HealthValid, TEXT("then")), HasRepairRoom(Graph));
-    ReleaseClock(Graph, Pin(CanHeal, TEXT("else")), false);
-    auto* Before = Assign(Graph, Pin(CanHeal, TEXT("then")), TEXT("ReplayBefore"), Health(Graph));
-    auto* Replay = Flag(Graph, Pin(Before, TEXT("then")), TEXT("ReplayingRepair"), true);
+    auto* HasTarget = Branch(Graph, Pin(Current, TEXT("then")), And(Graph,
+        Valid(Graph, Read(Graph, TEXT("RepairHealth"))), Valid(Graph, Read(Graph, TEXT("RepairOwner")))));
+    auto* Before = Assign(Graph, Pin(HasTarget, TEXT("then")), TEXT("ReplayBefore"), Health(Graph));
+    auto* Replay = WriteRepairAmounts(Graph, Pin(Before, TEXT("then")), true);
 
     auto* Pulse = Node<UK2Node_CallDelegate>(Graph);
     Pulse->DelegateReference.SetExternalMember(TEXT("UseTick"), UContinuousUsableComponent::StaticClass());
@@ -136,65 +149,57 @@ void ReplayHold(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Player, UEdGrap
     Wire(Player, Pulse, TEXT("User"));
     Wire(Hold.Key, Pulse, TEXT("Key"));
     Wire(Replay, Pulse, TEXT("execute"));
-    auto* Replayed = Flag(Graph, Pin(Pulse, TEXT("then")), TEXT("ReplayingRepair"), false);
+    // The callback can end the mission. Never mute the actor again after EndPlay released it.
+    auto* StillOwned = Branch(Graph, Pin(Pulse, TEXT("then")), And(Graph,
+        Read(Graph, TEXT("Cooperative")), Valid(Graph, Read(Graph, TEXT("RepairOwner")))));
+    auto* Replayed = WriteRepairAmounts(Graph, Pin(StillOwned, TEXT("then")), false);
 
-    // Preserve each phase. On a long hitch, resume a full period later without a repair burst.
-    auto* Period = Read(Graph, TEXT("ObservedPeriod"));
-    auto* Following = Math(Graph, TEXT("Add_FloatFloat"), DueAt, Period);
-    auto* Future = Math(Graph, TEXT("Greater_FloatFloat"), Following, Now(Graph));
-    auto* Later = Math(Graph, TEXT("Add_FloatFloat"), Now(Graph), Period);
-    auto* Advance = EditMap(Graph, Replayed, TEXT("Map_Add"), TEXT("CurrentHolds"), Player,
-        PickDeadline(Graph, Future, Following, Later));
-
-    // Validate each repairer. The game may accept one user's replay and reject another's.
-    auto* AfterValid = Branch(Graph, Pin(Advance, TEXT("then")), Valid(Graph, Read(Graph, TEXT("RepairHealth"))));
-    ReleaseClock(Graph, Pin(AfterValid, TEXT("else")), true);
-    auto* Gain = Math(Graph, TEXT("Greater_FloatFloat"), Health(Graph), Read(Graph, TEXT("ReplayBefore")));
-    auto* Verified = Branch(Graph, Pin(AfterValid, TEXT("then")), Gain);
-    ReleaseClock(Graph, Pin(Verified, TEXT("else")), true);
-    auto* Proving = Branch(Graph, Pin(Verified, TEXT("then")), ClockIs(Graph, TrialClock));
-    SetClock(Graph, Pin(Proving, TEXT("then")), SeparateClocks);
+    // An occasional rejected repair returns control to stock and permits a later attempt.
+    auto* AfterValid = Branch(Graph, Replayed, Valid(Graph, Read(Graph, TEXT("RepairHealth"))));
+    auto* NoGain = Math(Graph, TEXT("LessEqual_FloatFloat"), Health(Graph), Read(Graph, TEXT("ReplayBefore")));
+    auto* Failed = Branch(Graph, Pin(AfterValid, TEXT("then")), And(Graph, NoGain, HasRepairRoom(Graph)));
+    auto* Retry = Assign(Graph, Pin(Failed, TEXT("then")), TEXT("RetryAfter"),
+        Math(Graph, TEXT("Add_FloatFloat"), Now(Graph), Period));
+    CustomCall(Graph, Pin(Retry, TEXT("then")), TEXT("ReleaseRepairClock"));
 }
 
-// Decide whether to leave stock alone, test the handoff, maintain it, or restore immediately.
+// Leave solo stock repair untouched. Once cooperation starts, keep each continuing hold's phase.
 void UpdateRepairClock(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Repair)
 {
+    auto* SequenceNode = Sequence(Graph, Exec);
+    auto* Disjoint = Branch(Graph, Pin(SequenceNode, TEXT("then_0")), Not(Graph, Read(Graph, TEXT("ContinuingHold"))));
+    CustomCall(Graph, Pin(Disjoint, TEXT("then")), TEXT("ReleaseRepairClock"));
+
+    auto* Manage = Sequence(Graph, Pin(SequenceNode, TEXT("then_1")));
     auto* Length = Call(Graph, UBlueprintMapLibrary::StaticClass(), TEXT("Map_Length"));
     Wire(Read(Graph, TEXT("CurrentHolds")), Length, TEXT("TargetMap"));
-    auto* Count = Pin(Length, TEXT("ReturnValue"));
-    auto* HasTwo = IntCompare(Graph, TEXT("GreaterEqual_IntInt"), Count, TEXT("2"));
-    auto* HasHolds = IntCompare(Graph, TEXT("Greater_IntInt"), Count, TEXT("0"));
-    auto* Stock = Branch(Graph, Exec, ClockIs(Graph, StockClock));
-    TryRepairClock(Graph, Pin(Stock, TEXT("then")), Repair, HasTwo);
+    auto* HasTwo = IntCompare(Graph, TEXT("GreaterEqual_IntInt"), Pin(Length, TEXT("ReturnValue")), TEXT("2"));
+    auto* RetryDue = Math(Graph, TEXT("GreaterEqual_FloatFloat"), Now(Graph), Read(Graph, TEXT("RetryAfter")));
+    auto* MayStart = Branch(Graph, Pin(Manage, TEXT("then_0")),
+        And(Graph, HasTwo, And(Graph, RetryDue, Not(Graph, Read(Graph, TEXT("Cooperative"))))));
+    auto* Owner = Read(Graph, TEXT("RepairOwner"));
+    auto* Normal = Assign(Graph, Pin(MayStart, TEXT("then")), TEXT("NormalAmount"),
+        Read(Graph, NormalHeal, AEscortMule::StaticClass(), Owner));
+    auto* Combat = Assign(Graph, Pin(Normal, TEXT("then")), TEXT("UnderAttackAmount"),
+        Read(Graph, CombatHeal, AEscortMule::StaticClass(), Owner));
+    auto* Owned = Flag(Graph, Pin(Combat, TEXT("then")), TEXT("Cooperative"), true);
+    WriteRepairAmounts(Graph, Owned, false);
 
-    auto* Period = Read(Graph, TEXT("ObservedPeriod"));
-    auto* Interval = Read(Graph, TEXT("TimeBetweenTicks"), UContinuousUsableComponent::StaticClass(), Repair);
-    auto* Unchanged = Math(Graph, TEXT("EqualEqual_FloatFloat"), Interval, Period);
-    auto* HoldsTick = And(Graph, Unchanged, Not(Graph, IsRepairTickEnabled(Graph, Repair)));
-    auto* StillOurClock = Branch(Graph, Pin(Stock, TEXT("else")), HoldsTick);
-    ReleaseClock(Graph, Pin(StillOurClock, TEXT("else")), true);
-    auto* CanContinue = And(Graph, HasHolds, Read(Graph, TEXT("ContinuingHold")));
-    auto* Proving = ClockIs(Graph, TrialClock);
-    auto* AtLeastTwoInTrial = Math(Graph, TEXT("BooleanOR"), HasTwo, Not(Graph, Proving));
-    auto* Continuous = Branch(Graph, Pin(StillOurClock, TEXT("then")), And(Graph, CanContinue, AtLeastTwoInTrial));
-    ReleaseClock(Graph, Pin(Continuous, TEXT("else")), false);
-
-    // Wait through one nominal stock interval for an unsuppressed native timer to expose itself.
-    auto* Quiet = Math(Graph, TEXT("Greater_FloatFloat"), Now(Graph), Read(Graph, TEXT("TrialUntil")));
-    auto* Ready = Branch(Graph, Pin(Continuous, TEXT("then")), Math(Graph, TEXT("BooleanOR"), Quiet, Not(Graph, Proving)));
     auto* Keys = Call(Graph, UBlueprintMapLibrary::StaticClass(), TEXT("Map_Keys"));
     Wire(Read(Graph, TEXT("CurrentHolds")), Keys, TEXT("TargetMap"));
-    Wire(Pin(Ready, TEXT("then")), Keys, TEXT("execute"));
+    Wire(Pin(Manage, TEXT("then_1")), Keys, TEXT("execute"));
     auto* Loop = ForEach(Graph, Pin(Keys, TEXT("then")), Pin(Keys, TEXT("Keys")));
-    ReplayHold(Graph, Pin(Loop, TEXT("LoopBody")), Pin(Loop, TEXT("Array Element")), Repair);
+    ProcessDeadline(Graph, Pin(Loop, TEXT("LoopBody")), Pin(Loop, TEXT("Array Element")), Repair);
 }
 
 // Scan first, then select a clock and dispatch only validated due holds in this world.
 void ScanHolds(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Repair)
 {
-    auto* HealthValid = Branch(Graph, Exec, Valid(Graph, Read(Graph, TEXT("RepairHealth"))));
-    ReleaseClock(Graph, Pin(HealthValid, TEXT("else")), true);
-    auto* ClearNext = Flag(Graph, Pin(HealthValid, TEXT("then")), TEXT("ContinuingHold"), false);
+    auto* Period = Read(Graph, TEXT("TimeBetweenTicks"), UContinuousUsableComponent::StaticClass(), Repair);
+    auto* Positive = Branch(Graph, Exec, Math(Graph, TEXT("Greater_FloatFloat"), Period, nullptr));
+    CustomCall(Graph, Pin(Positive, TEXT("else")), TEXT("ReleaseRepairClock"));
+    auto* Update = Assign(Graph, Pin(Positive, TEXT("then")), TEXT("ObservedPeriod"), Period);
+    auto* ClearNext = Flag(Graph, Pin(Update, TEXT("then")), TEXT("ContinuingHold"), false);
     for (const auto* Name : CurrentClockFields)
     {
         ClearNext = Pin(EditMap(Graph, ClearNext, TEXT("Map_Clear"), Name), TEXT("then"));
@@ -208,10 +213,7 @@ void ScanHolds(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Repair)
 
     auto* After = Sequence(Graph, Pin(Loop, TEXT("Completed")));
     UpdateRepairClock(Graph, Pin(After, TEXT("then_0")), Repair);
-    auto* Finish = Flag(Graph, Pin(After, TEXT("then_1")), TEXT("StockPending"), false);
-    auto* StillValid = Branch(Graph, Finish, Valid(Graph, Read(Graph, TEXT("RepairHealth"))));
-    auto* Sample = Assign(Graph, Pin(StillValid, TEXT("then")), TEXT("LastHealth"), Health(Graph));
-    auto* Commit = Pin(Sample, TEXT("then"));
+    auto* Commit = Flag(Graph, Pin(After, TEXT("then_1")), TEXT("StockPending"), false);
     for (int32 Index = 0; Index < UE_ARRAY_COUNT(PreviousClockFields); ++Index)
     {
         Commit = Pin(Assign(Graph, Commit, PreviousClockFields[Index], Read(Graph, CurrentClockFields[Index])), TEXT("then"));

@@ -4,7 +4,7 @@
 
 A Deep Rock Galactic mod that makes each dwarf's repairs count when working on Doretta together in Escort Duty.
 
-Only the host installs `FixDorettaTogether_P.pak` using a DRG mod loader with `InitCave` support. Steam multiplayer testing is pending.
+The host installs `FixDorettaTogether_P.pak` using a DRG mod loader with `InitCave` support. Other players can join and repair Doretta without installing the mod.
 
 ## Build
 
