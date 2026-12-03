@@ -1,4 +1,10 @@
+<!-- Player guide for cooperative Doretta repairs in Deep Rock Galactic. -->
 # FixDorettaTogether
+
+[![Latest release](https://img.shields.io/github/v/release/LostPatrol/FixDorettaTogether?label=release&color=58a6ff&logo=github)](https://github.com/LostPatrol/FixDorettaTogether/releases/latest)
+[![GitHub stars](https://img.shields.io/github/stars/LostPatrol/FixDorettaTogether?style=flat&label=GitHub%20stars&color=2ea043)](https://github.com/LostPatrol/FixDorettaTogether/stargazers)
+[![Subscribe on mod.io](https://img.shields.io/badge/mod.io-subscribe-00b0b9)](https://mod.io/g/drg/m/fix-doretta-together)
+[![MIT license](https://img.shields.io/github/license/LostPatrol/FixDorettaTogether?color=97ca00)](LICENSE)
 
 ![Fix Doretta Together. A dwarf repairs Doretta with a pipe wrench.](docs/media/fix-doretta-together-cover.png)
 
